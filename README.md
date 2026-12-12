@@ -2,6 +2,8 @@
 
 A virtual fireplace that burns euro notes at your team's hourly spend rate. It’s a visual timer, not a financial ledger.
 
+[Open Budget Burner in your browser](https://alecalanis.github.io/budget-burner-app/budget-burner.html)
+
 ## Run locally
 
 Open [budget-burner.html](./budget-burner.html) in a browser with WebGL 2. There’s no build step, package installation, or server. The page loads pinned Three.js 0.169.0 from a CDN, so it needs an internet connection to render the fireplace. The budget controls still work if 3D rendering is unavailable.
