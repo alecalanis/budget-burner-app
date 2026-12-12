@@ -9,6 +9,7 @@ Open [budget-burner.html](./budget-burner.html) in a browser with WebGL 2. There
 - **Top right:** Set the number of people (1–50) and the hourly rate per person. The default is five people at €100 per hour each.
 - **Middle right:** Click the bill icon to throw the last selected denomination. Hover for one second or use the **⋯** button to choose another.
 - **Bottom right:** Pause or resume automatic burning, or toggle fire audio. Hover over the speaker or press **↓** while it is focused to open the volume controls. Audio starts muted.
+- **Picture-in-Picture:** The first button in the bottom row moves the live fireplace and its controls into an always-on-top window. Close it or select **Return to this tab** to bring the same session back. The button only appears in browsers with Document Picture-in-Picture support, and closing the original tab also closes the floating window.
 - **Restart:** The circular arrow next to the speaker clears the timer, budget, and ash without changing your settings. If auto burn is running, it immediately throws a new opening bill. If paused, it waits until you resume.
 - **Status line:** See elapsed burn time, the next denomination, and how long the current bills will cover. Pause freezes both timers, but manual throws and the fireplace animation remain available. The total updates when a note lands.
 
@@ -23,5 +24,6 @@ The URL stores the total, timer, pause state, remaining prepaid budget, next not
 - **Timing:** Auto burn throws a weighted-random note on startup. Its value buys time at the team's current spend rate: a €50 note buys six minutes at €500/hour, regardless of the next denomination. The next note is thrown when the balance runs out. Manual throws buy extra time, and changing the rate recalculates how long the remaining budget will last.
 - **Rendering:** Three.js renders the hearth and deforming banknotes. A reduced-resolution depth pass lets the ray-marched flame volume respect the logs, notes, and burned-through holes. Each note has a randomized trajectory, a collision-aware landing, and a procedural burn front. Landing notes kick up sparks, smoke, and ash; the ash bed builds as the total rises.
 - **Audio:** Web Audio synthesizes the fire bed and crackles. The output meter measures the generated audio after applying the volume setting.
+- **Picture-in-Picture:** The original tab owns the session and its shareable URL. The floating window hosts the same fireplace and controls, so there is no second timer or budget.
 
 The embedded banknote photographs are the European Central Bank's [72 dpi specimen images](https://www.ecb.europa.eu/euro/banknotes/images/html/index.en.html): Europa-series notes from €5 to €200, plus the first-series €500. Both sides retain the ECB specimen markings.
