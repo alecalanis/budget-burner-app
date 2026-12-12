@@ -46,10 +46,12 @@
   }
   .render-status { position: absolute; z-index: 1; left: 16px; right: 80px; bottom: 45px; font-size: .875rem; }
   .hearth-footer {
-    position: absolute; z-index: 1; left: max(clamp(16px, 3vw, 45px), env(safe-area-inset-left)); right: max(130px, calc(env(safe-area-inset-right) + 115px));
+    position: absolute; z-index: 1; left: max(clamp(16px, 3vw, 45px), env(safe-area-inset-left)); right: calc(max(16px, env(safe-area-inset-right)) + 172px);
     bottom: max(16px, env(safe-area-inset-bottom)); display: flex; flex-wrap: wrap; gap: 2px 12px;
     color: var(--muted); font-size: .8rem; pointer-events: none; text-shadow: 0 1px 5px #080504, 0 1px 12px #080504;
   }
+  .elapsed { color: var(--ink); white-space: nowrap; }
+  #elapsed { font: 600 .8rem/1.45 var(--mono); }
   .schedule { display: inline-flex; gap: .55em; white-space: nowrap; color: var(--ink); }
   #next-time { font: 600 .8rem/1.45 var(--mono); color: var(--ember); }
   #last:empty, #burning:empty { display: none; }
@@ -172,9 +174,13 @@
           </div>
         </section>
       </div>
+      <button class="dock-button" id="restart" type="button" aria-label="Restart burn" title="Restart burn">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5v5h5m-4.5-1a8 8 0 1 1-.2 6"></path></svg>
+      </button>
     </div>
   </aside>
   <div class="hearth-footer">
+    <span class="elapsed">Burn time <span id="elapsed">00:00</span></span>
     <span class="schedule"><span id="next-bill"></span><span id="next-time" aria-label="Time to next bill">--:--</span></span>
     <span id="last" role="status"></span>
     <span id="burning"></span>
@@ -218,29 +224,111 @@ function chooseNote() {
   return notes.find((_, index) => (draw -= weights[index]) < 0);
 }
 
-let preferences = { people: 5, hourly: 100, volume: 55, lastNote: 50 };
-try {
-  const saved = JSON.parse(localStorage.getItem('budget-burner-settings'));
-  if (Number.isInteger(saved?.people) && saved.people >= 1 && saved.people <= 50) preferences.people = saved.people;
-  if (Number.isFinite(saved?.hourly) && saved.hourly >= 0) preferences.hourly = saved.hourly;
-  if (Number.isFinite(saved?.volume)) preferences.volume = clamp(saved.volume, 0, 100);
-  if (notes.some(note => note.value === saved?.lastNote)) preferences.lastNote = saved.lastNote;
-} catch { /* Storage is optional when opened as a local file. */ }
+const stateUrl = () => new URL(location.href);
+const queryState = url => url.searchParams.get('state');
+const fragmentState = url => new URLSearchParams(url.hash.slice(1)).get('state');
+const stateLimit = 4096;
+const stateCheckpointMs = 60_000;
 
-function savePreferences() {
-  try { localStorage.setItem('budget-burner-settings', JSON.stringify(preferences)); }
-  catch { /* Current settings still apply without local storage. */ }
+async function readState() {
+  const url = stateUrl();
+  const encoded = (url.protocol === 'file:' && fragmentState(url)) || queryState(url);
+  if (!encoded || encoded.length > stateLimit || !/^[A-Za-z0-9_-]+$/.test(encoded)) return {};
+  try {
+    const bytes = Uint8Array.from(atob(encoded.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let json = '', size = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > stateLimit) {
+        await reader.cancel();
+        return {};
+      }
+      json += decoder.decode(value, { stream: true });
+    }
+    const restored = JSON.parse(json + decoder.decode());
+    if (restored?.v === 1 || restored?.v === 2) return restored;
+  } catch { /* Missing support or a malformed link should not prevent startup. */ }
+  return {};
 }
 
+const restored = await readState();
+const denomination = value => notes.find(note => note.value === value);
+const wholeNumber = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+const nonNegative = value => Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : 0;
+const preferences = {
+  people: wholeNumber(restored.people, 1, 50) ? restored.people : 5,
+  hourly: Number.isFinite(restored.hourly * 50) && typeof restored.hourly === 'number' && restored.hourly >= 0 ? restored.hourly : 100,
+  volume: wholeNumber(restored.volume, 0, 100) ? restored.volume : 55,
+  lastNote: denomination(restored.lastNote)?.value ?? 50
+};
 let fireplace;
-let paused = false;
-let total = 0;
-let accrued = 0;
-let next = chooseNote();
+let startupThrows = [];
+let paused = restored.paused === true;
+let muted = restored.muted !== false;
+let elapsedMs = nonNegative(restored.elapsedMs);
+let total = nonNegative(restored.total) + nonNegative(restored.pending);
+// Version 1 tracked unpaid spend, not prepaid time. Carry over the ledger but
+// let the next automatic note start the new balance.
+const restoredCredit = restored.credit;
+let credit = restored.v === 2 && Number.isFinite(restoredCredit) &&
+  Math.abs(restoredCredit) <= Number.MAX_SAFE_INTEGER ? restoredCredit : 0;
+let next = denomination(restored.next) ?? chooseNote();
 let lastTick = Date.now();
 let lastEvent = 0;
 let flights = 0;
+let pending = 0;
 const burning = new Set();
+
+let lastSnapshot;
+let lastStateSave = -Infinity;
+let saving = false;
+let saveAgain = false;
+let urlStateUnavailable = false;
+async function saveState() {
+  if (urlStateUnavailable) return;
+  if (saving) {
+    saveAgain = true;
+    return;
+  }
+  const json = JSON.stringify({
+    v: 2, ...preferences, muted, paused, total, pending, elapsedMs, credit, next: next.value
+  });
+  if (json === lastSnapshot) return;
+  lastStateSave = Date.now();
+  saving = true;
+  try {
+    const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'));
+    const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+    const encoded = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const url = stateUrl();
+    url.searchParams.set('state', encoded);
+    if (url.protocol === 'file:' && fragmentState(url)) url.hash = '';
+    try {
+      history.replaceState(history.state, '', url);
+    } catch (error) {
+      if (url.protocol !== 'file:' || error.name !== 'SecurityError') throw error;
+      // Some browsers only allow fragment updates for local files.
+      const localUrl = stateUrl();
+      localUrl.hash = new URLSearchParams({ state: encoded }).toString();
+      history.replaceState(history.state, '', localUrl);
+    }
+    lastSnapshot = json;
+  } catch {
+    urlStateUnavailable = true;
+  } finally {
+    saving = false;
+    if (saveAgain) {
+      saveAgain = false;
+      void saveState();
+    }
+  }
+}
+
 const durationFormat = seconds => {
   const minutes = Math.floor(seconds / 60);
   const twoDigits = value => String(value).padStart(2, '0');
@@ -261,49 +349,75 @@ function throwBill(note, origin) {
   const id = ++lastEvent;
   const landed = () => {
     flights--;
+    pending -= note.value;
     total += note.value;
     updateCounter();
     burning.add(id);
     showBurning();
     element('last').textContent = euros(note.value) + ' added · ' + origin;
-    if (soundscape) soundscape.flare();
+    soundscape?.flare();
+    void saveState();
   };
   const finished = () => { burning.delete(id); showBurning(); };
   flights++;
-  if (fireplace) fireplace.toss(note, landed, finished);
-  else {
-    landed();
-    setTimeout(finished, note.seconds * 1000);
-  }
+  pending += note.value;
+  credit += note.value;
+  const play = () => {
+    if (fireplace) fireplace.toss(note, landed, finished);
+    else {
+      landed();
+      setTimeout(finished, note.seconds * 1000);
+    }
+  };
+  if (startupThrows) startupThrows.push(play);
+  else play();
+  void saveState();
+  updateCountdown();
 }
 
+function updateCountdown() {
+  const rate = preferences.people * preferences.hourly;
+  const seconds = Math.ceil(Math.max(0, credit) / rate * 3600);
+  element('next-bill').textContent = 'Next: ' + euros(next.value);
+  element('next-time').textContent = paused ? 'Paused' : !rate ? 'No spend' :
+    !Number.isSafeInteger(seconds) || seconds > 35999999 ? '> 9,999 h' : durationFormat(seconds);
+}
+
+let elapsedSeconds = -1;
 function tick() {
   const now = Date.now();
   const elapsed = Math.max(0, now - lastTick);
   lastTick = now;
   const rate = preferences.people * preferences.hourly;
-  if (!paused && Number.isFinite(rate)) accrued += elapsed / 3600000 * rate;
+  if (!paused) {
+    elapsedMs += elapsed;
+    credit -= elapsed / 3600000 * rate;
+  }
+  const secondsBurnt = Math.floor(elapsedMs / 1000);
+  if (secondsBurnt !== elapsedSeconds) {
+    elapsedSeconds = secondsBurnt;
+    element('elapsed').textContent = durationFormat(secondsBurnt);
+  }
   let unseenTotal = 0;
   let steps = 0;
-  while (!paused && accrued >= next.value && steps < 1000) {
+  while (!paused && rate > 0 && credit <= 1e-9 && steps < 1000) {
     const due = next;
-    accrued -= due.value;
     next = chooseNote();
     steps++;
     // A throttled tab may owe many bills; count all, but only animate a few concurrently.
-    if (fireplace && !document.hidden && burning.size + flights < 6) throwBill(due, 'Auto burn');
-    else unseenTotal += due.value;
+    if ((fireplace || startupThrows) && !document.hidden && burning.size + flights < 6) throwBill(due, 'Auto burn');
+    else {
+      credit += due.value;
+      unseenTotal += due.value;
+    }
   }
   if (unseenTotal) {
     total += unseenTotal;
     updateCounter();
     element('last').textContent = euros(unseenTotal) + ' added · Auto burn';
   }
-  element('next-bill').textContent = 'Next: ' + euros(next.value);
-  const remaining = Math.max(0, next.value - accrued);
-  const seconds = Math.ceil(remaining / rate * 3600);
-  element('next-time').textContent = paused ? 'Paused' : !rate ? 'No spend' :
-    !Number.isSafeInteger(seconds) || seconds > 35999999 ? '> 9,999 h' : durationFormat(seconds);
+  updateCountdown();
+  if (steps || (!paused && now - lastStateSave >= stateCheckpointMs)) void saveState();
 }
 
 function updateRate() {
@@ -396,7 +510,6 @@ for (const note of notes) {
   button.addEventListener('click', () => {
     preferences.lastNote = note.value;
     updateRepeat();
-    savePreferences();
     showPanel(null);
     element('repeat').focus({ preventScroll: true });
     throwBill(note, 'Manual');
@@ -412,26 +525,66 @@ element('settings').addEventListener('submit', event => {
   tick();
   preferences.people = element('people').valueAsNumber;
   preferences.hourly = hourly.valueAsNumber;
-  savePreferences();
   updateRate();
   tick();
+  void saveState();
   element('saved').textContent = 'Budget settings applied.';
 });
-element('pause').addEventListener('click', event => {
-  tick();
-  paused = !paused;
-  const button = event.currentTarget;
+function updatePauseButton() {
+  const button = element('pause');
   button.dataset.paused = String(paused);
   button.setAttribute('aria-label', paused ? 'Resume auto burn' : 'Pause auto burn');
+}
+element('pause').addEventListener('click', () => {
   tick();
+  paused = !paused;
+  updatePauseButton();
+  tick();
+  void saveState();
 });
-setInterval(tick, 200);
-document.addEventListener('visibilitychange', tick);
-updateRate();
-tick();
+element('restart').addEventListener('click', () => {
+  elapsedMs = 0;
+  total = 0;
+  pending = 0;
+  credit = 0;
+  flights = 0;
+  next = chooseNote();
+  lastTick = Date.now();
+  burning.clear();
+  if (startupThrows) startupThrows.length = 0;
+  fireplace?.clearBurn();
+  showPanel(null);
+  element('last').textContent = 'Burn restarted';
+  updateCounter();
+  showBurning();
+  tick();
+  void saveState();
+});
 
 let soundscape;
-let muted = true;
+let audioReady = false;
+function updateSoundButton() {
+  const button = element('sound');
+  button.dataset.muted = String(muted || !audioReady);
+  button.setAttribute('aria-label', muted ? 'Unmute fire audio' : audioReady ? 'Mute fire audio' : 'Enable fire audio');
+}
+
+updateCounter();
+updatePauseButton();
+updateSoundButton();
+updateRate();
+tick();
+void saveState();
+setInterval(tick, 200);
+document.addEventListener('visibilitychange', () => {
+  tick();
+  void saveState();
+});
+window.addEventListener('hashchange', event => {
+  const url = new URL(event.newURL);
+  if (url.protocol === 'file:' && fragmentState(url) !== fragmentState(new URL(event.oldURL))) location.reload();
+});
+
 function createAudio() {
   const Context = window.AudioContext || window.webkitAudioContext;
   if (!Context) throw new Error('Web Audio unavailable');
@@ -508,12 +661,17 @@ element('sound').addEventListener('click', async event => {
   button.disabled = true;
   try {
     if (!soundscape) soundscape = createAudio();
-    if (muted) await soundscape.resume();
-    muted = !muted;
-    button.dataset.muted = String(muted);
-    button.setAttribute('aria-label', muted ? 'Unmute fire audio' : 'Mute fire audio');
+    if (muted || !audioReady) {
+      await soundscape.resume();
+      audioReady = true;
+      muted = false;
+    } else {
+      muted = true;
+    }
+    updateSoundButton();
     soundscape.volume(muted ? 0 : preferences.volume / 100);
     element('audio-status').hidden = true;
+    void saveState();
   } catch {
     element('audio-status').textContent = 'Audio is not available in this browser.';
     element('audio-status').hidden = false;
@@ -523,9 +681,9 @@ element('sound').addEventListener('click', async event => {
 element('volume').addEventListener('input', event => {
   preferences.volume = event.target.valueAsNumber;
   element('volume-value').textContent = preferences.volume + '%';
-  if (!muted) soundscape.volume(preferences.volume / 100);
-  savePreferences();
+  if (!muted && audioReady) soundscape.volume(preferences.volume / 100);
 });
+element('volume').addEventListener('change', () => void saveState());
 setInterval(() => {
   element('level').value = soundscape?.update(fireplace?.flicker ?? .4) ?? 0;
 }, 70);
@@ -1044,23 +1202,29 @@ function createFireplace(THREE, stage) {
   volume.renderOrder = 1;
   scene.add(volume);
 
-  const particleLimit = 350;
+  const SPARK = 0, SMOKE = 1, ASH = 2;
+  const particleLimit = 420;
   const particles = [];
   const particleGeometry = new THREE.BufferGeometry();
   const positions = new Float32Array(particleLimit * 3);
   const attributes = new Float32Array(particleLimit * 3);
+  const motion = new Float32Array(particleLimit * 3);
   particleGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3).setUsage(THREE.DynamicDrawUsage));
   particleGeometry.setAttribute('detail', new THREE.BufferAttribute(attributes, 3).setUsage(THREE.DynamicDrawUsage));
+  particleGeometry.setAttribute('motion', new THREE.BufferAttribute(motion, 3).setUsage(THREE.DynamicDrawUsage));
   particleGeometry.setDrawRange(0, 0);
   const particleMat = new THREE.ShaderMaterial({
     uniforms: { pixelScale: { value: 1 } },
     transparent: true, depthWrite: false,
     vertexShader: `
       attribute vec3 detail;
+      attribute vec3 motion;
       uniform float pixelScale;
       varying vec3 info;
+      varying vec3 drift;
       void main() {
         info = detail;
+        drift = motion;
         vec4 mv = modelViewMatrix * vec4(position, 1.);
         gl_Position = projectionMatrix * mv;
         gl_PointSize = clamp(detail.x * pixelScale / max(1., -mv.z), 1., 160.);
@@ -1068,18 +1232,28 @@ function createFireplace(THREE, stage) {
     `,
     fragmentShader: `
       varying vec3 info;
+      varying vec3 drift;
+      ${noiseGLSL}
       void main() {
-        vec2 xy = gl_PointCoord * 2. - 1.;
+        vec2 uv = gl_PointCoord * 2. - 1.;
+        float s = sin(drift.x), c = cos(drift.x);
+        vec2 xy = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y);
         float radius = length(xy);
-        float alpha = max(0., 1. - radius);
         if (info.z < .5) {
-          vec3 tone = mix(vec3(1., .07, .006), vec3(1., .83, .51), alpha * alpha);
-          gl_FragColor = vec4(tone, pow(alpha, 1.75) * info.y);
+          float trail = 1. - smoothstep(.03, .44, abs(xy.x) + .36 * abs(xy.y + .15));
+          float tip = 1. - smoothstep(.02, .38, length(xy - vec2(0., .25)));
+          float glow = max(0., 1. - radius);
+          vec3 tone = mix(vec3(.86, .16, .025), vec3(1., .87, .62), tip * drift.y);
+          gl_FragColor = vec4(tone, (tip * .68 + trail * .44 + glow * .25) * info.y);
         } else if (info.z < 1.5) {
-          gl_FragColor = vec4(.19, .145, .131, alpha * alpha * info.y * .105);
+          float folds = fbm(xy * 2.7 + vec2(drift.z, drift.y * 1.2));
+          float cloud = smoothstep(.03, .58, 1. - length(xy * vec2(1.05, .91)) + (folds - .5) * .6);
+          vec3 tone = mix(vec3(.26, .25, .25), vec3(.52, .43, .36), drift.y * .55);
+          gl_FragColor = vec4(tone, cloud * (.34 + .66 * folds) * info.y);
         } else {
-          float shard = step(abs(xy.x + xy.y * .36) + abs(xy.y) * .68, .68);
-          gl_FragColor = vec4(.215, .147, .12, shard * info.y * .82);
+          float shard = step(abs(xy.x + xy.y * .29) + abs(xy.y) * .64, .69);
+          vec3 tone = mix(vec3(.30, .27, .24), vec3(.85, .29, .08), drift.y * .48);
+          gl_FragColor = vec4(tone, shard * info.y);
         }
       }
     `
@@ -1089,15 +1263,17 @@ function createFireplace(THREE, stage) {
   pointCloud.renderOrder = 2;
   scene.add(pointCloud);
 
-  function emit(x, y, z, kind = 0) {
+  function emit(x, y, z, kind = SPARK, energy = 1) {
     if (particles.length >= particleLimit) return;
-    const smoke = kind === 1;
-    const life = smoke ? random(2.0, 4.5) : random(.7, 2.35);
+    const smoke = kind === SMOKE;
+    const flake = kind === ASH;
+    const life = smoke ? random(2.3, 4.2) : flake ? random(1.1, 2.4) : random(.42, 1.3);
     particles.push({
-      x, y, z, kind, life, maxLife: life,
-      size: smoke ? random(.32, .6) : random(.034, .105),
-      vx: random(-.37, .37), vy: smoke ? random(.35, .63) : random(.25, 1.14),
-      vz: random(-.13, .25), phase: random(0, 12)
+      x, y, z, kind, energy, life, maxLife: life,
+      size: smoke ? random(.31, .62) : flake ? random(.027, .081) : random(.035, .105),
+      vx: random(-.42, .42) * (smoke ? .65 : energy),
+      vy: smoke ? random(.36, .67) : flake ? random(.18, .64) : random(.55, 1.74) * energy,
+      vz: random(-.2, .28), phase: random(0, 12)
     });
   }
 
@@ -1108,23 +1284,69 @@ function createFireplace(THREE, stage) {
       mote.life -= dt;
       if (mote.life <= 0) continue;
       const ratio = mote.life / mote.maxLife;
-      mote.x += (mote.vx + Math.sin(time * 2.4 + mote.phase) * .22) * dt;
+      const age = 1 - ratio;
+      const breeze = Math.sin(time * 2.4 + mote.phase);
+      const smoke = mote.kind === SMOKE;
+      const flake = mote.kind === ASH;
+      if (!smoke) mote.vy -= dt * (flake ? 1.22 : .54);
+      const vx = mote.vx + breeze * (smoke ? .24 + age * .28 : .13);
+      mote.x += vx * dt;
       mote.y += mote.vy * dt;
       mote.z += mote.vz * dt;
+      if (mote.y < .09 && !smoke) continue;
       const offset = count * 3;
       positions[offset] = mote.x;
       positions[offset + 1] = mote.y;
       positions[offset + 2] = mote.z;
-      attributes[offset] = mote.size * (mote.kind === 1 ? 1 + (1 - ratio) * 1.7 : .7 + ratio * .3);
-      attributes[offset + 1] = Math.min(1, ratio * 2.8, (1 - ratio) * 12);
+      attributes[offset] = mote.size * (smoke ? 1 + age * 2.3 : .68 + ratio * .32);
+      const opacity = smoke ? (.075 + .115 * mote.energy) * (1 - age * .55) : flake ? .78 : .79 + breeze * .2;
+      attributes[offset + 1] = opacity * Math.min(1, ratio * 2.8, age * 12);
       attributes[offset + 2] = mote.kind;
+      motion[offset] = smoke || flake ? mote.phase + age * (flake ? 8 : 1.45) : Math.atan2(-vx, mote.vy);
+      motion[offset + 1] = ratio;
+      motion[offset + 2] = mote.phase;
       particles[count++] = mote;
     }
     particles.length = count;
     particleGeometry.setDrawRange(0, count);
     particleGeometry.attributes.position.needsUpdate = true;
     particleGeometry.attributes.detail.needsUpdate = true;
+    particleGeometry.attributes.motion.needsUpdate = true;
   }
+
+  // A bounded bed of flakes grows with the total. Fixed placement within the
+  // hearth makes the visible accumulation reproducible from a shared URL.
+  const ashCapacity = 280;
+  const ashBed = new THREE.InstancedMesh(
+    new THREE.IcosahedronGeometry(1, 0),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .99, emissive: 0x26211e, emissiveIntensity: .24 }),
+    ashCapacity
+  );
+  const flakeMesh = new THREE.Object3D();
+  const flakeColor = new THREE.Color();
+  const paleAsh = new THREE.Color(0xaba39a);
+  let ashSeed = 14721;
+  const ashRandom = () => {
+    ashSeed = (Math.imul(1664525, ashSeed) + 1013904223) >>> 0;
+    return ashSeed / 4294967296;
+  };
+  for (let i = 0; i < ashCapacity; i++) {
+    const angle = ashRandom() * Math.PI * 2;
+    const distance = .67 + ashRandom() ** .69 * 1.55;
+    const size = .017 + ashRandom() ** 2 * .069;
+    flakeMesh.position.set(Math.cos(angle) * distance * 1.25, .006 + size * .14, .34 + Math.sin(angle) * distance * .69);
+    flakeMesh.rotation.set(ashRandom() * .32, angle, ashRandom() * .39);
+    flakeMesh.scale.set(size, size * .18, size * (.42 + ashRandom() * .6));
+    flakeMesh.updateMatrix();
+    ashBed.setMatrixAt(i, flakeMesh.matrix);
+    ashBed.setColorAt(i, flakeColor.set(0x342d28).lerp(paleAsh, ashRandom() ** 1.6));
+  }
+  ashBed.layers.enable(1);
+  ashBed.frustumCulled = false;
+  const ashTarget = () => ashCapacity * (1 - Math.exp(-total / 620));
+  let ashCount = ashTarget();
+  ashBed.count = Math.round(ashCount);
+  scene.add(ashBed);
 
   const textureLoader = new THREE.TextureLoader();
   const noteMaps = new Map(notes.map(note => {
@@ -1234,6 +1456,25 @@ function createFireplace(THREE, stage) {
     activeBills.push(bill);
   }
 
+  function disposeBill(bill) {
+    scene.remove(bill.mesh);
+    bill.geometry.dispose();
+    bill.paper.dispose();
+    if (bill.flame) {
+      scene.remove(bill.flame.body);
+      bill.flame.material.dispose();
+    }
+  }
+
+  function clearBurn() {
+    for (const bill of activeBills) disposeBill(bill);
+    activeBills.length = 0;
+    particles.length = 0;
+    particleGeometry.setDrawRange(0, 0);
+    ashCount = 0;
+    ashBed.count = 0;
+  }
+
   function updateBill(bill, now, time) {
     const age = (now - bill.start) / 1000;
     const landingAge = age - bill.flight;
@@ -1243,16 +1484,13 @@ function createFireplace(THREE, stage) {
     if (!bill.landed && u >= 1) {
       bill.landed = true;
       bill.onLand();
-      for (let j = 0; j < 8; j++) emit(bill.x + random(-.22, .22), bill.contactHeight - .12, bill.z);
+      const y = bill.contactHeight - .10;
+      for (let j = 0; j < 15; j++) emit(bill.x + random(-.24, .24), y, bill.z, SPARK, random(.9, 1.65));
+      for (let j = 0; j < 7; j++) emit(bill.x + random(-.38, .38), y + random(.04, .38), bill.z + random(-.12, .18), SMOKE, random(.7, 1.45));
+      for (let j = 0; j < 4; j++) emit(bill.x + random(-.22, .22), y, bill.z, ASH);
     }
     if (burn >= 1) {
-      scene.remove(bill.mesh);
-      bill.geometry.dispose();
-      bill.paper.dispose();
-      if (bill.flame) {
-        scene.remove(bill.flame.body);
-        bill.flame.material.dispose();
-      }
+      disposeBill(bill);
       bill.onFinish();
       return false;
     }
@@ -1322,12 +1560,12 @@ function createFireplace(THREE, stage) {
       flame.material.uniforms.time.value = time;
       flame.material.uniforms.power.value = Math.min(1, (burn - .035) * 14, (1 - burn) * 13);
       if (age >= bill.nextSpark) {
-        emit(burnPosition.x, burnPosition.y, burnPosition.z + .1, Math.random() < .24 ? 2 : 0);
-        if (Math.random() < .35) emit(burnPosition.x, burnPosition.y + .2, burnPosition.z + .1, 1);
+        emit(burnPosition.x, burnPosition.y, burnPosition.z + .1, Math.random() < .44 ? ASH : SPARK);
+        if (Math.random() < .48) emit(burnPosition.x, burnPosition.y + .2, burnPosition.z + .1, SMOKE, 1 - burn * .54);
         if (Math.abs(signal.value - bill.hole.z) < .1) {
           burnPosition.set((bill.hole.x - .5) * bill.width, (bill.hole.y - .5) * bill.paperHeight, .07);
           mesh.localToWorld(burnPosition);
-          emit(burnPosition.x, burnPosition.y, burnPosition.z, 2);
+          emit(burnPosition.x, burnPosition.y, burnPosition.z, ASH);
         }
         bill.nextSpark = age + random(.08, .39);
       }
@@ -1356,6 +1594,7 @@ function createFireplace(THREE, stage) {
   let previous = started;
   let emberClock = 0;
   let smokeClock = 0;
+  let crackleClock = 0;
   let flicker = .48;
   renderer.setAnimationLoop(now => {
     const time = (now - started) / 1000;
@@ -1382,10 +1621,17 @@ function createFireplace(THREE, stage) {
       emit(random(-1.6, 1.6), random(.55, 1.35), random(-.3, .9));
       emberClock = time + random(.035, .12);
     }
-    if (time >= smokeClock) {
-      emit(random(-1.1, 1.1), random(1.37, 2), random(-.9, -.1), 1);
-      smokeClock = time + random(.12, .23);
+    if (time >= crackleClock) {
+      const x = random(-1.5, 1.5), z = random(-.32, .90);
+      for (let i = 0; i < 6; i++) emit(x + random(-.10, .10), random(.24, .55), z, SPARK, random(.85, 1.35));
+      crackleClock = time + random(.65, 2.8);
     }
+    if (time >= smokeClock) {
+      emit(random(-1.1, 1.1), random(1.28, 1.95), random(-.9, -.24), SMOKE, .25);
+      smokeClock = time + random(.22, .46);
+    }
+    ashCount += (ashTarget() - ashCount) * Math.min(1, dt * .12);
+    ashBed.count = Math.round(ashCount);
     for (let i = activeBills.length - 1; i >= 0; i--) {
       if (!updateBill(activeBills[i], now, time)) activeBills.splice(i, 1);
     }
@@ -1404,7 +1650,7 @@ function createFireplace(THREE, stage) {
     status.hidden = false;
   });
   renderer.domElement.addEventListener('webglcontextrestored', () => { element('render-status').hidden = true; });
-  return { toss, get flicker() { return flicker; } };
+  return { toss, clearBurn, get flicker() { return flicker; } };
 }
 
 async function lightFireplace() {
@@ -1424,6 +1670,10 @@ async function lightFireplace() {
   } catch (error) {
     element('render-status').textContent = 'The 3D fireplace needs WebGL 2 and a connection to load Three.js. The budget controls still work.';
     console.warn('Budget burner:', error);
+  } finally {
+    const queued = startupThrows;
+    startupThrows = null;
+    for (const play of queued) play();
   }
 }
 lightFireplace();

@@ -9,12 +9,19 @@ Open [budget-burner.html](./budget-burner.html) in a browser with WebGL 2. There
 - **Top right:** Set the number of people (1–50) and the hourly rate per person. The default is five people at €100 per hour each.
 - **Middle right:** Click the bill icon to throw the last selected denomination. Hover for one second or use the **⋯** button to choose another.
 - **Bottom right:** Pause or resume automatic burning, or toggle fire audio. Hover over the speaker or press **↓** while it is focused to open the volume controls. Audio starts muted.
-- **Status line:** See the next denomination and its countdown. The total updates when a note lands.
+- **Restart:** The circular arrow next to the speaker clears the timer, budget, and ash without changing your settings. If auto burn is running, it immediately throws a new opening bill. If paused, it waits until you resume.
+- **Status line:** See elapsed burn time, the next denomination, and how long the current bills will cover. Pause freezes both timers, but manual throws and the fireplace animation remain available. The total updates when a note lands.
+
+## Resume or share a session
+
+Copy the current URL. It contains a versioned, gzip-compressed snapshot encoded as URL-safe Base64 in `?state=…`. If your browser restricts query updates for local files, the app uses `#state=…` instead. To guarantee a query URL locally, run `python3 -m http.server 8000` from this folder and open `http://localhost:8000/budget-burner.html`.
+
+The URL stores the total, timer, pause state, remaining prepaid budget, next note, and control settings. It updates when a note is thrown or lands, when settings change, and after one minute without a checkpoint while the timer is running. The on-screen timers still update every second. No browser storage is required. Time spent with the page closed does not count. A note already in flight is added to the total when resuming from the URL without buying time twice; transient animations are not replayed. Older links retain their totals and settings and start a fresh prepaid balance. Restored audio still needs a click to start.
 
 ## How it works
 
-- **Timing:** Auto burn chooses a weighted-random denomination, accrues spend from elapsed wall-clock time, and throws the note once its value is covered. At €500/hour, a €50 note is due in six minutes. Manual throws add to the total without changing the automatic countdown. The total resets on reload; preferences are saved locally when browser storage is available.
-- **Rendering:** Three.js renders the hearth and deforming banknotes. A reduced-resolution depth pass lets the ray-marched flame volume respect the logs, notes, and burned-through holes. Each note has a randomized trajectory, a collision-aware landing, and a procedural burn front.
+- **Timing:** Auto burn throws a weighted-random note on startup. Its value buys time at the team's current spend rate: a €50 note buys six minutes at €500/hour, regardless of the next denomination. The next note is thrown when the balance runs out. Manual throws buy extra time, and changing the rate recalculates how long the remaining budget will last.
+- **Rendering:** Three.js renders the hearth and deforming banknotes. A reduced-resolution depth pass lets the ray-marched flame volume respect the logs, notes, and burned-through holes. Each note has a randomized trajectory, a collision-aware landing, and a procedural burn front. Landing notes kick up sparks, smoke, and ash; the ash bed builds as the total rises.
 - **Audio:** Web Audio synthesizes the fire bed and crackles. The output meter measures the generated audio after applying the volume setting.
 
 The embedded banknote photographs are the European Central Bank's [72 dpi specimen images](https://www.ecb.europa.eu/euro/banknotes/images/html/index.en.html): Europa-series notes from €5 to €200, plus the first-series €500. Both sides retain the ECB specimen markings.
