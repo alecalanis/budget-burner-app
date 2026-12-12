@@ -26,4 +26,10 @@ The URL stores the total, timer, pause state, remaining prepaid budget, next not
 - **Audio:** Web Audio synthesizes the fire bed and crackles. The output meter measures the generated audio after applying the volume setting.
 - **Picture-in-Picture:** The original tab owns the session and its shareable URL. The floating window hosts the same fireplace and controls, so there is no second timer or budget.
 
-The embedded banknote photographs are the European Central Bank's [72 dpi specimen images](https://www.ecb.europa.eu/euro/banknotes/images/html/index.en.html): Europa-series notes from €5 to €200, plus the first-series €500. Both sides retain the ECB specimen markings.
+## License and third-party notices
+
+The original Budget Burner code and documentation are licensed under the [GNU Affero General Public License, version 3 only](./LICENSE) (`AGPL-3.0-only`). Keep the license and notices with redistributed copies.
+
+- **Banknotes:** The embedded photographs are the European Central Bank's [72 dpi specimen images](https://www.ecb.europa.eu/euro/banknotes/images/html/index.en.html): Europa-series notes from €5 to €200, plus the first-series €500. Both sides retain the ECB specimen markings. These images are not relicensed under the AGPL; the ECB's reproduction rules apply.
+- **Three.js:** The separately loaded [Three.js 0.169.0](https://github.com/mrdoob/three.js/blob/r169/LICENSE) library is under the MIT license.
+- **Branding:** The software license does not grant permission to imply that a fork is the official Budget Burner project or that its maintainers endorse it. You may identify Budget Burner as the source of a fork.
