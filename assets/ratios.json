@@ -1,0 +1,16 @@
+{
+  "ecb-5-front": 0.5176471,
+  "ecb-5-reverse": 0.5176471,
+  "ecb-10-front": 0.523416,
+  "ecb-10-reverse": 0.5277778,
+  "ecb-20-front": 0.5411141,
+  "ecb-20-reverse": 0.5411141,
+  "ecb-50-front": 0.5491184,
+  "ecb-50-reverse": 0.5491184,
+  "ecb-100-front": 0.5227818,
+  "ecb-100-reverse": 0.529976,
+  "ecb-200-front": 0.5023041,
+  "ecb-200-reverse": 0.5023041,
+  "ecb-500-front": 0.5110132,
+  "ecb-500-reverse": 0.5110132
+}
